@@ -1,0 +1,106 @@
+worker_processes auto;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    # Логирование
+    log_format main '$remote_addr - [$time_local] "$request" '
+                    '$status $body_bytes_sent '
+                    '"$http_referer" "$http_user_agent" '
+                    's3_path=$s3_uri';
+
+    access_log /var/log/nginx/access.log main;
+    error_log  /var/log/nginx/error.log warn;
+
+    # S3 upstream
+    upstream minio_s3 {
+        server minio.s3-demo.svc.cluster.local:9000;
+    }
+
+    server {
+        listen 8080;
+        server_name _;
+
+        # --- Proxy для чтения файлов (GET) ---
+        # GET /files/<bucket>/<key> → MinIO GET /<bucket>/<key>
+        #
+        # Пример: GET /files/nginx-proxy/hello.txt
+        #         → MinIO GET /nginx-proxy/hello.txt
+
+        location ~* ^/files/(?<s3_bucket>[^/]+)/(?<s3_key>.*)$ {
+            set $s3_uri "/${s3_bucket}/${s3_key}";
+
+            proxy_pass http://minio_s3$s3_uri;
+            proxy_method GET;
+
+            proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+            proxy_set_header Connection "";
+            proxy_set_header Authorization "";
+
+            proxy_hide_header x-amz-request-id;
+            proxy_hide_header x-amz-id-2;
+
+            # Добавляем заголовки для скачивания
+            add_header X-S3-Proxy "nginx-s3-proxy" always;
+
+            # Кеширование (опционально)
+            proxy_buffering off;
+        }
+
+        # --- Proxy для загрузки файлов (PUT через S3 API) ---
+        # PUT /upload/<bucket>/<key> → MinIO PUT /<bucket>/<key>
+        #
+        # Работает только если бакет имеет anonymous write или
+        # мы передаём credentials через заголовки.
+        # Для демо используем presigned URL или прокси с auth.
+
+        location ~* ^/upload/(?<s3_bucket>[^/]+)/(?<s3_key>.*)$ {
+            set $s3_uri "/${s3_bucket}/${s3_key}";
+
+            # Передаём заголовок авторизации от клиента
+            proxy_pass http://minio_s3$s3_uri;
+            proxy_method PUT;
+
+            proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+            proxy_set_header Connection "";
+            proxy_set_header Content-Type $content_type;
+
+            proxy_hide_header x-amz-request-id;
+            proxy_hide_header x-amz-id-2;
+
+            add_header X-S3-Proxy "nginx-s3-proxy" always;
+        }
+
+        # --- Proxy для DELETE ---
+        location ~* ^/delete/(?<s3_bucket>[^/]+)/(?<s3_key>.*)$ {
+            set $s3_uri "/${s3_bucket}/${s3_key}";
+
+            proxy_pass http://minio_s3$s3_uri;
+            proxy_method DELETE;
+
+            proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+            proxy_set_header Connection "";
+            proxy_set_header Authorization "";
+
+            add_header X-S3-Proxy "nginx-s3-proxy" always;
+        }
+
+        # --- Health check ---
+        location /health {
+            access_log off;
+            return 200 'OK';
+            add_header Content-Type text/plain;
+        }
+
+        # --- Список бакетов ---
+        location /list/(?<s3_bucket>[^/]+) {
+            proxy_pass http://minio_s3/${s3_bucket};
+            proxy_method GET;
+            proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+            proxy_set_header Connection "";
+            proxy_set_header Authorization "";
+        }
+    }
+}

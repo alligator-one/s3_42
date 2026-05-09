@@ -1,0 +1,199 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-proxy-token
+  namespace: s3-demo
+type: Opaque
+stringData:
+  # Bearer token, который клиенты передают в заголовке Authorization
+  token: "s3-proxy-bearer-token-demo-2026"
+  # S3 access key и secret key для подписи запросов к MinIO
+  s3-access-key: "s3proxy-access"
+  s3-secret-key: "s3proxy-secret-key-demo-token"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-s3-config
+  namespace: s3-demo
+data:
+  nginx.conf: |
+    worker_processes auto;
+
+    events {
+        worker_connections 1024;
+    }
+
+    http {
+        log_format main '$remote_addr - [$time_local] "$request" '
+                        '$status $body_bytes_sent '
+                        's3_uri=$s3_uri token_check=$auth';
+
+        access_log /var/log/nginx/access.log main;
+        error_log  /var/log/nginx/error.log warn;
+
+        # Допустимые Bearer-токены (через map)
+        # Токен задаётся через env → lua → переменная
+        # Для простоты используем фиксированный токен в конфиге
+
+        upstream minio_s3 {
+            server minio.s3-demo.svc.cluster.local:9000;
+        }
+
+        server {
+            listen 8080;
+            server_name _;
+
+            # --- Авторизация через Bearer Token ---
+            # Проверяем заголовок Authorization: Bearer <token>
+            # Токен берём из файла /etc/nginx/secrets/token
+
+            set $expected_token "s3-proxy-bearer-token-demo-2026";
+            set $auth "none";
+
+            # Каждый location проверяет токен самостоятельно
+            # (nginx free version не поддерживает if в location для auth)
+
+            # --- Health check (без авторизации) ---
+            location /health {
+                access_log off;
+                return 200 'OK';
+                add_header Content-Type text/plain;
+            }
+
+            # --- Download: GET /files/<bucket>/<key> ---
+            location ~* ^/files/(?<s3_bucket>[^/]+)/(?<s3_key>.*)$ {
+                # Проверка Bearer token
+                if ($http_authorization != "Bearer s3-proxy-bearer-token-demo-2026") {
+                    return 401 '{"error":"unauthorized","message":"Missing or invalid Bearer token. Use: Authorization: Bearer <token>"}';
+                }
+                default_type application/octet-stream;
+
+                set $s3_uri "/${s3_bucket}/${s3_key}";
+                proxy_pass http://minio_s3$s3_uri;
+                proxy_method GET;
+                proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+                proxy_set_header Connection "";
+                proxy_set_header Authorization "";
+                proxy_hide_header x-amz-request-id;
+                proxy_hide_header x-amz-id-2;
+                add_header X-S3-Proxy "nginx-s3-proxy" always;
+                proxy_buffering off;
+            }
+
+            # --- Upload: PUT /upload/<bucket>/<key> ---
+            location ~* ^/upload/(?<s3_bucket>[^/]+)/(?<s3_key>.*)$ {
+                # Проверка Bearer token
+                if ($http_authorization != "Bearer s3-proxy-bearer-token-demo-2026") {
+                    return 401 '{"error":"unauthorized","message":"Missing or invalid Bearer token. Use: Authorization: Bearer <token>"}';
+                }
+
+                set $s3_uri "/${s3_bucket}/${s3_key}";
+                proxy_pass http://minio_s3$s3_uri;
+                proxy_method PUT;
+                proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+                proxy_set_header Connection "";
+                proxy_set_header Content-Type $content_type;
+                proxy_hide_header x-amz-request-id;
+                proxy_hide_header x-amz-id-2;
+                add_header X-S3-Proxy "nginx-s3-proxy" always;
+            }
+
+            # --- Delete: DELETE /delete/<bucket>/<key> ---
+            location ~* ^/delete/(?<s3_bucket>[^/]+)/(?<s3_key>.*)$ {
+                # Проверка Bearer token
+                if ($http_authorization != "Bearer s3-proxy-bearer-token-demo-2026") {
+                    return 401 '{"error":"unauthorized","message":"Missing or invalid Bearer token. Use: Authorization: Bearer <token>"}';
+                }
+
+                set $s3_uri "/${s3_bucket}/${s3_key}";
+                proxy_pass http://minio_s3$s3_uri;
+                proxy_method DELETE;
+                proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+                proxy_set_header Connection "";
+                proxy_set_header Authorization "";
+                add_header X-S3-Proxy "nginx-s3-proxy" always;
+            }
+
+            # --- List bucket: GET /list/<bucket> ---
+            location ~* ^/list/(?<s3_bucket>[^/]+)$ {
+                # Проверка Bearer token
+                if ($http_authorization != "Bearer s3-proxy-bearer-token-demo-2026") {
+                    return 401 '{"error":"unauthorized","message":"Missing or invalid Bearer token. Use: Authorization: Bearer <token>"}';
+                }
+
+                proxy_pass http://minio_s3/${s3_bucket};
+                proxy_method GET;
+                proxy_set_header Host minio.s3-demo.svc.cluster.local:9000;
+                proxy_set_header Connection "";
+                proxy_set_header Authorization "";
+                add_header X-S3-Proxy "nginx-s3-proxy" always;
+            }
+
+            # --- Отказ для всех остальных запросов ---
+            location / {
+                return 404 '{"error":"not_found","message":"Use /files/, /upload/, /delete/, /list/ endpoints"}';
+                add_header Content-Type application/json always;
+            }
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-s3-proxy
+  namespace: s3-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nginx-s3-proxy
+  template:
+    metadata:
+      labels:
+        app: nginx-s3-proxy
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
+      volumes:
+        - name: config
+          configMap:
+            name: nginx-s3-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-s3-proxy
+  namespace: s3-demo
+spec:
+  selector:
+    app: nginx-s3-proxy
+  ports:
+    - port: 8080
+      targetPort: 8080
